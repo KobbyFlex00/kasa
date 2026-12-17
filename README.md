@@ -6,11 +6,15 @@ other Ghanaian languages, translating local-language speech into English.
 
 ## How it works
 
-- Audio is captured or decoded **in the browser** and cut into 2-minute, 16 kHz mono WAV parts
-  (~3.8 MB each). Long meetings never hit upload limits, and parts are transcribed *while you record*.
-- Each part goes to `/api/meetings/:id/chunks`, which sends it to the **Gemini API** and stores the
-  text in **Neon Postgres**. Audio is never stored on the server; the organiser can download a
-  compressed copy (~10 MB/hour) after recording.
+- Recordings are uploaded **straight from the browser to the Gemini Files API** (our server only
+  hands out a one-time upload URL), so file size is not limited by Vercel. Several files can be
+  picked at once; they are processed in name order.
+- Audio-only files (MP3, M4A/MP4, WAV, AAC, OGG, FLAC, WebM) are uploaded as they are. Files with
+  a video track, or formats Gemini can't read, are converted to 16 kHz mono WAV in the browser first.
+- Live recordings are captured in the browser and sent in 30-minute WAV blocks.
+- `/api/meetings/:id/transcribe` transcribes each file in windows of up to 30 minutes (one Gemini
+  request each, keeping within free-tier daily limits), stores the text in **Neon Postgres**, then
+  deletes the audio from Gemini. Audio is never stored on our server.
 - "Generate minutes" sends the full transcript (plus optional house template) to Gemini.
 - Minutes are Markdown, editable in the app, exported to `.docx` in the browser or printed to PDF.
 - Access is protected by a shared passcode (`APP_PASSCODE`).
@@ -34,8 +38,9 @@ other Ghanaian languages, translating local-language speech into English.
   that could mention patients or staff matters, switch to a paid Gemini tier (or another provider
   with no-training terms) before going live, or agree that such details are not discussed on record.
 - **Vercel Hobby** is for non-commercial use; an organisation's production use needs Vercel Pro.
-- Free-tier rate limits: parts are sent one at a time and retried automatically on HTTP 429.
-- Browser decoding of uploaded files needs ~250 MB RAM per hour of audio; use a laptop for long files.
+- Free-tier rate limits: one request per 30 minutes of audio, sent one at a time and retried on HTTP 429.
+  Check your project's daily limits at https://aistudio.google.com/rate-limit
+- Converting a video file in the browser needs ~250 MB RAM per hour of audio; use a laptop for long videos.
 
 ## Roadmap ideas
 

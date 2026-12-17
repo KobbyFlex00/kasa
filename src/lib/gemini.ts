@@ -11,30 +11,85 @@ export class GeminiError extends Error {
   }
 }
 
-type Part = { text: string } | { inline_data: { mime_type: string; data: string } };
+type Part =
+  | { text: string }
+  | { inline_data: { mime_type: string; data: string } }
+  | { file_data: { mime_type: string; file_uri: string } };
 
-export async function generate(parts: Part[], opts: { temperature?: number } = {}) {
+function apiKey() {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw new GeminiError("GEMINI_API_KEY is not set on the server", 500);
+  return key;
+}
 
+async function failure(res: Response, what: string): Promise<never> {
+  const body = await res.text();
+  let message = body.slice(0, 500);
+  try {
+    message = JSON.parse(body).error?.message ?? message;
+  } catch {}
+  throw new GeminiError(`${what} ${res.status}: ${message}`, res.status === 429 ? 429 : 502);
+}
+
+const ROOT = "https://generativelanguage.googleapis.com";
+
+/**
+ * Starts a resumable upload to the Gemini Files API and returns the one-time upload URL.
+ * The browser then sends the file straight to Google, so large recordings never pass
+ * through our server (which is limited to 4.5 MB per request on Vercel).
+ */
+export async function startUpload(opts: { size: number; mimeType: string; displayName: string; origin: string | null }) {
+  const headers: Record<string, string> = {
+    "x-goog-api-key": apiKey(),
+    "content-type": "application/json",
+    "x-goog-upload-protocol": "resumable",
+    "x-goog-upload-command": "start",
+    "x-goog-upload-header-content-length": String(opts.size),
+    "x-goog-upload-header-content-type": opts.mimeType,
+  };
+  // The upload session only answers browser (CORS) requests from the origin that started it.
+  if (opts.origin) headers.origin = opts.origin;
+  const res = await fetch(`${ROOT}/upload/v1beta/files`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ file: { display_name: opts.displayName } }),
+  });
+  if (!res.ok) await failure(res, "Gemini upload");
+  const url = res.headers.get("x-goog-upload-url");
+  if (!url) throw new GeminiError("Gemini did not return an upload URL", 502);
+  return url;
+}
+
+/** Waits until an uploaded file has been processed and can be used in a prompt. */
+export async function waitForFile(name: string, timeoutMs = 90_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const res = await fetch(`${ROOT}/v1beta/${name}`, { headers: { "x-goog-api-key": apiKey() } });
+    if (!res.ok) await failure(res, "Gemini file");
+    const file = await res.json();
+    if (file.state === "ACTIVE") return file as { name: string; uri: string; mimeType: string };
+    if (file.state === "FAILED") throw new GeminiError("Gemini could not process this audio file", 502);
+    if (Date.now() > deadline) throw new GeminiError("Gemini is still processing the file. Try again shortly.", 503);
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+
+export async function deleteFile(name: string) {
+  await fetch(`${ROOT}/v1beta/${name}`, { method: "DELETE", headers: { "x-goog-api-key": apiKey() } }).catch(() => {});
+}
+
+export async function generate(parts: Part[], opts: { temperature?: number } = {}) {
   const res = await fetch(`${BASE}/${MODEL}:generateContent`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-goog-api-key": key },
+    headers: { "content-type": "application/json", "x-goog-api-key": apiKey() },
     body: JSON.stringify({
       contents: [{ role: "user", parts }],
       generationConfig: { temperature: opts.temperature ?? 0.2 },
     }),
   });
 
-  if (!res.ok) {
-    const body = await res.text();
-    let message = body.slice(0, 500);
-    try {
-      message = JSON.parse(body).error?.message ?? message;
-    } catch {}
-    // 429 = free-tier rate limit; the browser retries after a pause.
-    throw new GeminiError(`Gemini ${res.status}: ${message}`, res.status === 429 ? 429 : 502);
-  }
+  // 429 = free-tier rate limit; the browser retries after a pause.
+  if (!res.ok) await failure(res, "Gemini");
 
   const data = await res.json();
   const candidate = data.candidates?.[0];
@@ -46,21 +101,29 @@ export async function generate(parts: Part[], opts: { temperature?: number } = {
   return text.trim();
 }
 
-export function transcriptionPrompt(previousTail: string) {
-  return `You are transcribing one segment of an in-person staff meeting recorded in Ghana.
+const clock = (sec: number) => {
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+};
+
+export function transcriptionPrompt(previousTail: string, range?: { start: number; end: number }) {
+  return `You are transcribing ${range ? `the part of this recording from ${clock(range.start)} to ${clock(range.end)}` : "a recording"} of an in-person staff meeting in Ghana.
 The speakers mostly use English, but may switch to Twi or other Ghanaian languages.
 
 Rules:
-- Transcribe everything said in this audio segment, in order. Do not summarise.
+- Transcribe everything said${range ? ` between ${clock(range.start)} and ${clock(range.end)} only` : ""}, in order. Do not summarise.
 - Start a new line each time the speaker changes, formatted as "Speaker N: words".
   If a speaker states their name or is addressed by name, use the name instead.
 - When someone speaks Twi or another local language, write what they said, then the English
   translation in square brackets, e.g. "Me pɛ sɛ ... [I want ...]". If you cannot tell the
   words, give only the English meaning in square brackets marked "(translated)".
 - Mark inaudible parts as [inaudible]. Never invent words.
-- If the segment has no speech, reply with exactly: [no speech]
+- If there is no speech, reply with exactly: [no speech]
 - Output only the transcript, no headings or commentary.
-${previousTail ? `\nFor continuity, the previous segment ended with:\n"""${previousTail}"""\nKeep the same speaker labels where you can.` : ""}`;
+${previousTail ? `\nFor continuity, the previous part of the transcript ended with:\n"""${previousTail}"""\nKeep the same speaker labels where you can.` : ""}`;
 }
 
 export function minutesPrompt(input: {

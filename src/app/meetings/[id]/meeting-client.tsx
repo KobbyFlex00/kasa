@@ -2,8 +2,8 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { MeetingRecorder, splitFile, TARGET_RATE } from "@/lib/audio";
-import { UploadQueue, type SegmentState } from "@/lib/upload-queue";
+import { convertToWav, geminiTypes, MeetingRecorder, probeFile, TARGET_RATE } from "@/lib/audio";
+import { Pipeline, type ItemState } from "@/lib/pipeline";
 import { MinutesPreview } from "./minutes-preview";
 
 type Meeting = { id: string; title: string; meeting_date: string | null; location: string | null;
@@ -34,11 +34,11 @@ export function MeetingClient({ id }: { id: string }) {
   const [recState, setRecState] = useState<"idle" | "recording" | "paused" | "stopping">("idle");
   const [elapsed, setElapsed] = useState(0);
   const [level, setLevel] = useState(0);
-  const [segments, setSegments] = useState<SegmentState[]>([]);
+  const [items, setItems] = useState<ItemState[]>([]);
   const [backup, setBackup] = useState<Blob | null>(null);
   const [audioMsg, setAudioMsg] = useState("");
   const recorder = useRef<MeetingRecorder | null>(null);
-  const queue = useRef<UploadQueue | null>(null);
+  const pipeline = useRef<Pipeline | null>(null);
   const nextIndex = useRef(0);
 
   // Minutes
@@ -68,15 +68,15 @@ export function MeetingClient({ id }: { id: string }) {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- initial data load
     void load();
     setTemplate(localStorage.getItem("minutes-template") ?? "");
-    queue.current = new UploadQueue(
+    pipeline.current = new Pipeline(
       id,
-      (q) => setSegments([...q.states.values()].sort((a, b) => a.index - b.index)),
+      setItems,
       (seq, text) => setChunks((cs) => [...cs.filter((c) => c.seq !== seq), { seq, text }].sort((a, b) => a.seq - b.seq)),
     );
   }, [id, load]);
 
-  const pending = segments.filter((s) => s.status === "waiting" || s.status === "sending").length;
-  const failed = segments.filter((s) => s.status === "failed");
+  const pending = items.filter((s) => s.status !== "done" && s.status !== "failed").length;
+  const failed = items.filter((s) => s.status === "failed");
   const busyAudio = recState !== "idle" || pending > 0;
 
   // Warn before closing the tab while audio has not been transcribed yet.
@@ -96,9 +96,19 @@ export function MeetingClient({ id }: { id: string }) {
   async function startRecording() {
     setAudioMsg("");
     setBackup(null);
+    let block = 0;
     const r = new MeetingRecorder(
-      { onSegment: (blob, i) => queue.current?.add(blob, i), onLevel: (v) => setLevel(v) },
-      nextIndex.current,
+      {
+        onSegment: (blob) => {
+          block++;
+          nextIndex.current = pipeline.current!.add({
+            blob, label: `Live recording, part ${block}`, uploadType: "audio/wav", tryAs: ["audio/wav"],
+            duration: blob.size / (TARGET_RATE * 2), firstSeq: nextIndex.current,
+          });
+        },
+        onLevel: (v) => setLevel(v),
+      },
+      0,
     );
     try {
       await r.start();
@@ -116,27 +126,41 @@ export function MeetingClient({ id }: { id: string }) {
     if (!r) return;
     setRecState("stopping");
     const backupBlob = await r.stop();
-    nextIndex.current = Math.max(nextIndex.current, r.nextIndex);
     recorder.current = null;
     setBackup(backupBlob);
     setRecState("idle");
     setLevel(0);
   }
 
-  async function onFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+  async function onFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    // Sort by name so recordings split by the phone (e.g. REC001, REC002) stay in order.
+    const files = [...(e.target.files ?? [])].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     e.target.value = "";
-    if (!file) return;
-    setAudioMsg(`Reading ${file.name}…`);
-    try {
-      const { segments: segs, seconds } = await splitFile(file);
-      const start = nextIndex.current;
-      nextIndex.current += segs.length;
-      segs.forEach((b, i) => queue.current?.add(b, start + i));
-      setAudioMsg(`${file.name}: ${fmt(seconds)} of audio split into ${segs.length} parts. Transcribing…`);
-    } catch (err) {
-      setAudioMsg((err as Error).message);
+    for (const file of files) {
+      setAudioMsg(`Checking ${file.name}…`);
+      const { duration, hasVideo } = await probeFile(file);
+      const types = geminiTypes(file, hasVideo);
+      if (types) {
+        nextIndex.current = pipeline.current!.add({
+          blob: file, label: file.name, uploadType: types.upload, tryAs: types.tryAs, duration, firstSeq: nextIndex.current,
+        });
+        continue;
+      }
+      setAudioMsg(`${file.name} ${hasVideo ? "contains video" : "is in a format Gemini can't read"}; extracting the audio…`);
+      try {
+        const { segments } = await convertToWav(file);
+        segments.forEach((blob, i) => {
+          nextIndex.current = pipeline.current!.add({
+            blob, label: segments.length > 1 ? `${file.name} (part ${i + 1})` : file.name, uploadType: "audio/wav",
+            tryAs: ["audio/wav"], duration: blob.size / (TARGET_RATE * 2), firstSeq: nextIndex.current,
+          });
+        });
+      } catch (err) {
+        setAudioMsg(`${file.name}: ${(err as Error).message}`);
+        return;
+      }
     }
+    setAudioMsg("");
   }
 
   async function generateMinutes() {
@@ -223,38 +247,45 @@ export function MeetingClient({ id }: { id: string }) {
           )}
           {recState === "idle" && (
             <label className="btn-secondary cursor-pointer">
-              Upload a recording
-              <input type="file" accept="audio/*,video/*,.m4a,.mp3,.wav,.aac,.ogg,.webm,.amr" className="hidden"
-                onChange={onFile} disabled={pending > 0} />
+              Upload recordings
+              <input type="file" multiple accept="audio/*,video/*,.m4a,.mp3,.wav,.aac,.ogg,.webm,.flac" className="hidden"
+                onChange={onFiles} />
             </label>
           )}
         </div>
         {recState !== "idle" && (
           <p className="text-sm text-gray-600">
-            Keep this tab open and the device plugged in. Every 2 minutes of audio is transcribed while you record.
+            Keep this tab open and the device plugged in. Audio is sent for transcription every 30 minutes and when you stop.
           </p>
         )}
         {audioMsg && <p className="text-sm text-gray-700">{audioMsg}</p>}
-        {segments.length > 0 && (
-          <div className="text-sm">
-            <div className="mb-1 flex flex-wrap gap-1">
-              {segments.map((s) => (
-                <span key={s.index} title={s.error ?? s.status} className={`h-3 w-6 rounded ${
-                  s.status === "done" ? "bg-green-500" : s.status === "failed" ? "bg-red-500"
-                    : s.status === "sending" ? "animate-pulse bg-amber-400" : "bg-gray-300"}`} />
-              ))}
-            </div>
-            <p className="text-gray-600">
-              {segments.filter((s) => s.status === "done").length} of {segments.length} parts transcribed
-              {pending ? " · working…" : ""}
-            </p>
-            {failed.length > 0 && (
-              <p className="mt-1 text-red-700">
-                {failed.length} part(s) failed: {failed[0].error}{" "}
-                <button className="underline" onClick={() => queue.current?.retryFailed()}>Retry</button>
-              </p>
-            )}
-          </div>
+        {items.length > 0 && (
+          <ul className="space-y-2 text-sm">
+            {items.map((it) => (
+              <li key={it.key} className="rounded-lg border border-gray-200 p-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-medium">{it.label}</span>
+                  <span className={`shrink-0 text-xs ${it.status === "done" ? "text-green-700" : it.status === "failed" ? "text-red-700" : "text-gray-600"}`}>
+                    {it.status === "waiting" && "Waiting"}
+                    {it.status === "uploading" && `Uploading ${Math.round(it.progress * 100)}%`}
+                    {it.status === "transcribing" && (it.windows > 1 ? `Transcribing ${it.windowsDone + 1} of ${it.windows}…` : "Transcribing… (1–3 min)")}
+                    {it.status === "done" && "✓ Transcribed"}
+                    {it.status === "failed" && "Failed"}
+                  </span>
+                </div>
+                {(it.status === "uploading" || it.status === "transcribing") && (
+                  <div className="mt-1 h-1.5 overflow-hidden rounded bg-gray-200">
+                    <div className={`h-full ${it.status === "transcribing" ? "animate-pulse bg-amber-400" : "bg-brand"}`}
+                      style={{ width: `${it.status === "uploading" ? it.progress * 100 : 100}%` }} />
+                  </div>
+                )}
+                {it.error && <p className="mt-1 text-xs text-red-700">{it.error}</p>}
+              </li>
+            ))}
+          </ul>
+        )}
+        {failed.length > 0 && (
+          <button className="btn-secondary" onClick={() => pipeline.current?.retryFailed()}>Retry failed</button>
         )}
         {backup && (
           <button className="btn-secondary" onClick={() => download(backup,
@@ -282,7 +313,7 @@ export function MeetingClient({ id }: { id: string }) {
           <div className="mt-3 max-h-96 space-y-3 overflow-y-auto whitespace-pre-wrap rounded-lg bg-gray-50 p-3 text-sm">
             {chunks.length === 0 ? <p className="text-gray-500">Nothing transcribed yet.</p> : chunks.map((c) => (
               <div key={c.seq}>
-                <p className="text-xs font-medium text-gray-400">{fmt(c.seq * 120)}</p>
+                <p className="text-xs font-medium text-gray-400">Part {c.seq + 1}</p>
                 <p>{c.text}</p>
               </div>
             ))}

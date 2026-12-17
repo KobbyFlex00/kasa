@@ -1,8 +1,8 @@
-// Browser-only audio helpers. Everything is converted to 16 kHz mono 16-bit WAV in
-// ~2-minute segments (~3.8 MB each): small enough for one request, and a format Gemini accepts.
+// Browser-only audio helpers. Live recordings (and files that need converting) become
+// 16 kHz mono 16-bit WAV in blocks of up to 30 minutes (~58 MB), uploaded straight to Gemini.
 
 export const TARGET_RATE = 16000;
-export const SEGMENT_SECONDS = 120;
+export const SEGMENT_SECONDS = 30 * 60;
 const SEGMENT_SAMPLES = TARGET_RATE * SEGMENT_SECONDS;
 
 export function encodeWav(samples: Int16Array, rate = TARGET_RATE): Blob {
@@ -181,18 +181,64 @@ export class MeetingRecorder {
   }
 }
 
+/** Reads a file's duration and whether it has a video track, without decoding it. */
+export function probeFile(file: File): Promise<{ duration: number | null; hasVideo: boolean }> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const el = document.createElement("video");
+    let settled = false;
+    const done = (r: { duration: number | null; hasVideo: boolean }) => {
+      if (settled) return;
+      settled = true;
+      URL.revokeObjectURL(url);
+      el.removeAttribute("src");
+      resolve(r);
+    };
+    el.preload = "metadata";
+    el.muted = true;
+    el.onloadedmetadata = () =>
+      done({ duration: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null, hasVideo: el.videoWidth > 0 });
+    el.onerror = () => done({ duration: null, hasVideo: false });
+    setTimeout(() => done({ duration: null, hasVideo: false }), 15000);
+    el.src = url;
+  });
+}
+
+const BY_EXTENSION: Record<string, string> = {
+  mp3: "audio/mpeg", m4a: "audio/mp4", mp4: "audio/mp4", aac: "audio/aac", wav: "audio/wav",
+  ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/ogg", flac: "audio/flac", webm: "audio/webm",
+};
+
 /**
- * Splits an existing recording (mp3, m4a, wav, webm, ogg ...) into WAV segments.
- * Decoding happens in the browser at 16 kHz, so a 1-hour file needs roughly 250 MB of memory.
+ * Picks how to send a file to Gemini: its upload type, plus the names to try in the prompt
+ * (some containers go by several). Returns null when the browser should convert it to WAV first.
  */
-export async function splitFile(file: File): Promise<{ segments: Blob[]; seconds: number }> {
+export function geminiTypes(file: File, hasVideo: boolean): { upload: string; tryAs: string[] } | null {
+  if (hasVideo) return null; // video frames would use far more of the free quota than the audio
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  const type = (file.type || BY_EXTENSION[ext] || "").toLowerCase();
+  if (/mp4|m4a|x-m4a/.test(type)) return { upload: "audio/mp4", tryAs: ["audio/mp4", "audio/m4a", "audio/aac", "video/mp4"] };
+  if (/mpeg|mp3/.test(type)) return { upload: "audio/mpeg", tryAs: ["audio/mp3", "audio/mpeg"] };
+  if (/wav/.test(type)) return { upload: "audio/wav", tryAs: ["audio/wav"] };
+  if (/aac/.test(type)) return { upload: "audio/aac", tryAs: ["audio/aac"] };
+  if (/ogg|opus/.test(type)) return { upload: "audio/ogg", tryAs: ["audio/ogg", "audio/opus"] };
+  if (/flac/.test(type)) return { upload: "audio/flac", tryAs: ["audio/flac"] };
+  if (/webm/.test(type)) return { upload: "audio/webm", tryAs: ["audio/webm", "video/webm"] };
+  return null; // e.g. AMR or 3GP from older phones
+}
+
+/**
+ * Converts a recording the browser can play (including video files) into 30-minute WAV blocks.
+ * Decoding happens in memory, roughly 250 MB per hour of audio, so long files need a laptop.
+ */
+export async function convertToWav(file: File): Promise<{ segments: Blob[]; seconds: number }> {
   const bytes = await file.arrayBuffer();
   const ctx = new OfflineAudioContext(1, 1, TARGET_RATE);
   let decoded: AudioBuffer;
   try {
     decoded = await ctx.decodeAudioData(bytes);
   } catch {
-    throw new Error("This browser cannot read that audio file. Try MP3, M4A or WAV, or use Chrome.");
+    throw new Error("This browser cannot read that file. Try Chrome, or convert it to MP3 first.");
   }
   const len = decoded.length;
   const mono = new Float32Array(len);
