@@ -1,36 +1,43 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Kasa: meetings to minutes
 
-## Getting Started
+Record an in-person meeting in the browser (or upload a recording) and get a transcript plus
+formal minutes you can edit, export to Word/PDF and share. It handles English mixed with Twi and
+other Ghanaian languages, translating local-language speech into English.
 
-First, run the development server:
+## How it works
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- Audio is captured or decoded **in the browser** and cut into 2-minute, 16 kHz mono WAV parts
+  (~3.8 MB each). Long meetings never hit upload limits, and parts are transcribed *while you record*.
+- Each part goes to `/api/meetings/:id/chunks`, which sends it to the **Gemini API** and stores the
+  text in **Neon Postgres**. Audio is never stored on the server; the organiser can download a
+  compressed copy (~10 MB/hour) after recording.
+- "Generate minutes" sends the full transcript (plus optional house template) to Gemini.
+- Minutes are Markdown, editable in the app, exported to `.docx` in the browser or printed to PDF.
+- Access is protected by a shared passcode (`APP_PASSCODE`).
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Setup
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+1. Get a free Gemini key at https://aistudio.google.com/apikey
+2. Create a Neon project and copy the **pooled** connection string.
+3. `cp .env.example .env.local` and fill it in.
+4. `npm install && npm run db:migrate && npm run dev`
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Deploy to Vercel
 
-## Learn More
+1. Push this folder to a GitHub repository and import it at https://vercel.com/new
+2. Add the environment variables from `.env.example` in the project settings.
+3. Deploy. Open the site on a laptop or phone, sign in with the passcode, and start a meeting.
 
-To learn more about Next.js, take a look at the following resources:
+## Before real (non-demo) use
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- **Privacy:** Gemini's free tier may use submitted data to improve Google's products. For meetings
+  that could mention patients or staff matters, switch to a paid Gemini tier (or another provider
+  with no-training terms) before going live, or agree that such details are not discussed on record.
+- **Vercel Hobby** is for non-commercial use; an organisation's production use needs Vercel Pro.
+- Free-tier rate limits: parts are sent one at a time and retried automatically on HTTP 429.
+- Browser decoding of uploaded files needs ~250 MB RAM per hour of audio; use a laptop for long files.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Roadmap ideas
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Per-organisation accounts, email/WhatsApp sharing, action-item tracking across meetings,
+speaker names, calendar integration, custom templates stored per organisation.
