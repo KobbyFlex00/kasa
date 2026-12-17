@@ -26,6 +26,8 @@ type Item = {
   fileName?: string;
 };
 
+const clock = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, "0")}`;
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export class Pipeline {
@@ -36,7 +38,7 @@ export class Pipeline {
   constructor(
     private meetingId: string,
     private onChange: (states: ItemState[]) => void,
-    private onTranscribed: (seq: number, text: string) => void,
+    private onTranscribed: (seq: number, text: string, source: string | null) => void,
   ) {}
 
   /** Adds a recording and reserves transcript part numbers for it. Returns the next free part number. */
@@ -106,9 +108,10 @@ export class Pipeline {
           seq: item.firstSeq + w,
           ...(s.windows > 1 && end ? { start, end } : {}),
           last: w === s.windows - 1,
+          source: s.windows > 1 && end ? `${s.label} (${clock(start)}–${clock(end)})` : s.label,
         }),
       );
-      this.onTranscribed(res.seq, res.text);
+      this.onTranscribed(res.seq, res.text, res.source ?? null);
       s.windowsDone = w + 1;
       this.emit();
     }

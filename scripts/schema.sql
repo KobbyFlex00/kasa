@@ -26,3 +26,5 @@ CREATE TABLE IF NOT EXISTS minutes (
 );
 
 CREATE INDEX IF NOT EXISTS meetings_created_at_idx ON meetings (created_at DESC);
+
+ALTER TABLE transcript_chunks ADD COLUMN IF NOT EXISTS source text;

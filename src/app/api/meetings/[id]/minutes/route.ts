@@ -3,6 +3,8 @@ import { sql, type Meeting } from "@/lib/db";
 import { MODEL, generate, minutesPrompt } from "@/lib/gemini";
 import { cleanText, errorResponse, isUuid } from "@/lib/http";
 
+export const maxDuration = 300;
+
 // Generate minutes from the stored transcript.
 export async function POST(request: Request, ctx: RouteContext<"/api/meetings/[id]/minutes">) {
   const { id } = await ctx.params;

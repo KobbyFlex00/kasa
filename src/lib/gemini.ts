@@ -78,18 +78,28 @@ export async function deleteFile(name: string) {
   await fetch(`${ROOT}/v1beta/${name}`, { method: "DELETE", headers: { "x-goog-api-key": apiKey() } }).catch(() => {});
 }
 
-export async function generate(parts: Part[], opts: { temperature?: number } = {}) {
-  const res = await fetch(`${BASE}/${MODEL}:generateContent`, {
+// Used when the main model is overloaded (HTTP 503) or failing; Flash-Lite has more free capacity.
+export const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || "gemini-flash-lite-latest";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function generateWith(model: string, parts: Part[], temperature: number) {
+  const res = await fetch(`${BASE}/${model}:generateContent`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-goog-api-key": apiKey() },
     body: JSON.stringify({
       contents: [{ role: "user", parts }],
-      generationConfig: { temperature: opts.temperature ?? 0.2 },
+      generationConfig: { temperature },
     }),
   });
-
-  // 429 = free-tier rate limit; the browser retries after a pause.
-  if (!res.ok) await failure(res, "Gemini");
+  if (!res.ok) {
+    // Keep 503 ("high demand") distinguishable so we can retry or switch models.
+    if (res.status === 503 || res.status === 500) {
+      const err = await failure(res, "Gemini").catch((e: GeminiError) => e);
+      throw Object.assign(err, { overloaded: true });
+    }
+    await failure(res, "Gemini"); // 429 = free-tier rate limit; the browser retries after a pause.
+  }
 
   const data = await res.json();
   const candidate = data.candidates?.[0];
@@ -99,6 +109,36 @@ export async function generate(parts: Part[], opts: { temperature?: number } = {
     throw new GeminiError(`Gemini stopped early: ${candidate.finishReason}`, 502);
   }
   return text.trim();
+}
+
+/**
+ * Calls the main model, retrying briefly when Google reports high demand (HTTP 503),
+ * then falls back to the lighter model before giving up.
+ */
+export async function generate(parts: Part[], opts: { temperature?: number } = {}) {
+  const temperature = opts.temperature ?? 0.2;
+  const plan = [
+    { model: MODEL, wait: 0 },
+    { model: MODEL, wait: 4000 },
+    { model: FALLBACK_MODEL, wait: 2000 },
+    { model: FALLBACK_MODEL, wait: 8000 },
+  ].filter((step, i, all) => i < 2 || step.model !== all[0].model);
+  let lastError: unknown;
+  for (const step of plan) {
+    if (step.wait) await sleep(step.wait);
+    try {
+      return await generateWith(step.model, parts, temperature);
+    } catch (err) {
+      lastError = err;
+      if (!(err as { overloaded?: boolean }).overloaded) throw err;
+      console.warn(`Gemini ${step.model} overloaded, trying next option`);
+    }
+  }
+  const err = lastError as GeminiError;
+  throw new GeminiError(
+    "Google's AI service is overloaded right now. Wait a few minutes and try again.",
+    err?.status === 429 ? 429 : 503,
+  );
 }
 
 const clock = (sec: number) => {

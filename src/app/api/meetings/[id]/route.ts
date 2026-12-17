@@ -10,7 +10,7 @@ export async function GET(_req: Request, ctx: RouteContext<"/api/meetings/[id]">
     const [meetings, chunks, minutes] = await Promise.all([
       db`SELECT id, title, meeting_date::text, location, attendees, notes, created_at, updated_at
          FROM meetings WHERE id = ${id}` as unknown as Promise<Meeting[]>,
-      db`SELECT seq, text, created_at FROM transcript_chunks
+      db`SELECT seq, text, source, created_at FROM transcript_chunks
          WHERE meeting_id = ${id} ORDER BY seq` as unknown as Promise<Chunk[]>,
       db`SELECT markdown, model, updated_at FROM minutes WHERE meeting_id = ${id}` as unknown as Promise<Minutes[]>,
     ]);

@@ -8,7 +8,7 @@ import { MinutesPreview } from "./minutes-preview";
 
 type Meeting = { id: string; title: string; meeting_date: string | null; location: string | null;
   attendees: string | null; notes: string | null };
-type Chunk = { seq: number; text: string };
+type Chunk = { seq: number; text: string; source?: string | null };
 
 const fmt = (sec: number) => {
   const s = Math.floor(sec);
@@ -71,7 +71,7 @@ export function MeetingClient({ id }: { id: string }) {
     pipeline.current = new Pipeline(
       id,
       setItems,
-      (seq, text) => setChunks((cs) => [...cs.filter((c) => c.seq !== seq), { seq, text }].sort((a, b) => a.seq - b.seq)),
+      (seq, text, source) => setChunks((cs) => [...cs.filter((c) => c.seq !== seq), { seq, text, source }].sort((a, b) => a.seq - b.seq)),
     );
   }, [id, load]);
 
@@ -134,7 +134,10 @@ export function MeetingClient({ id }: { id: string }) {
 
   async function onFiles(e: React.ChangeEvent<HTMLInputElement>) {
     // Sort by name so recordings split by the phone (e.g. REC001, REC002) stay in order.
-    const files = [...(e.target.files ?? [])].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    // Compare names without extensions, so "Meeting.m4a" comes before "Meeting 2.m4a".
+    const base = (n: string) => n.replace(/(\.[a-z0-9]{2,4})+$/i, "").trim();
+    const files = [...(e.target.files ?? [])].sort((a, b) =>
+      base(a.name).localeCompare(base(b.name), undefined, { numeric: true, sensitivity: "base" }));
     e.target.value = "";
     for (const file of files) {
       setAudioMsg(`Checking ${file.name}…`);
@@ -163,6 +166,17 @@ export function MeetingClient({ id }: { id: string }) {
     setAudioMsg("");
   }
 
+  async function movePart(index: number, dir: -1 | 1) {
+    const order = chunks.map((c) => c.seq);
+    const j = index + dir;
+    if (j < 0 || j >= order.length) return;
+    [order[index], order[j]] = [order[j], order[index]];
+    const res = await fetch(`/api/meetings/${id}/order`, { method: "PUT",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ order }) });
+    if (res.ok) await load();
+    else setAudioMsg("Could not reorder the transcript. Reload the page and try again.");
+  }
+
   async function generateMinutes() {
     if (savedMarkdown && !confirm("Replace the current minutes with a new draft? Your edits will be lost.")) return;
     localStorage.setItem("minutes-template", template);
@@ -173,7 +187,8 @@ export function MeetingClient({ id }: { id: string }) {
     const data = await res.json().catch(() => ({}));
     setMinutesBusy("");
     if (!res.ok) return setMinutesMsg(res.status === 429
-      ? "The free AI quota is busy. Wait a minute and try again." : data.error || "Could not generate minutes");
+      ? "The free AI quota is used up for now. Wait a minute (or until tomorrow if the daily limit is reached) and try again."
+      : data.error || "Could not generate minutes");
     setMarkdown(data.markdown);
     setSavedMarkdown(data.markdown);
     setTab("preview");
@@ -311,9 +326,22 @@ export function MeetingClient({ id }: { id: string }) {
         </div>
         {showTranscript && (
           <div className="mt-3 max-h-96 space-y-3 overflow-y-auto whitespace-pre-wrap rounded-lg bg-gray-50 p-3 text-sm">
-            {chunks.length === 0 ? <p className="text-gray-500">Nothing transcribed yet.</p> : chunks.map((c) => (
+            {chunks.length > 1 && (
+              <p className="text-xs text-gray-500">Parts out of order? Use ↑ ↓ to fix them before generating minutes.</p>
+            )}
+            {chunks.length === 0 ? <p className="text-gray-500">Nothing transcribed yet.</p> : chunks.map((c, i) => (
               <div key={c.seq}>
-                <p className="text-xs font-medium text-gray-400">Part {c.seq + 1}</p>
+                <div className="flex items-center gap-2 text-xs font-medium text-gray-400">
+                  <span>Part {i + 1}{c.source ? ` · ${c.source}` : ""}</span>
+                  {chunks.length > 1 && !busyAudio && (
+                    <span className="ml-auto flex gap-1">
+                      <button className="rounded border border-gray-300 px-1.5 hover:bg-white disabled:opacity-30" disabled={i === 0}
+                        onClick={() => movePart(i, -1)} aria-label="Move part up">↑</button>
+                      <button className="rounded border border-gray-300 px-1.5 hover:bg-white disabled:opacity-30" disabled={i === chunks.length - 1}
+                        onClick={() => movePart(i, 1)} aria-label="Move part down">↓</button>
+                    </span>
+                  )}
+                </div>
                 <p>{c.text}</p>
               </div>
             ))}

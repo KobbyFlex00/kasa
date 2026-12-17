@@ -22,5 +22,5 @@ export type Meeting = {
   updated_at: string;
 };
 
-export type Chunk = { seq: number; text: string; created_at: string };
+export type Chunk = { seq: number; text: string; source: string | null; created_at: string };
 export type Minutes = { markdown: string; model: string | null; updated_at: string };

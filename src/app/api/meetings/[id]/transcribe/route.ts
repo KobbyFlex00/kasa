@@ -23,6 +23,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/meetings/[i
   if (!fileName || !mimeTypes.length || !Number.isInteger(seq) || seq < 0 || seq > 100_000) {
     return NextResponse.json({ error: "Invalid request" }, { status: 400 });
   }
+  const source = typeof body.source === "string" ? body.source.slice(0, 200) : null;
   const range = Number.isFinite(start) && Number.isFinite(end) && end > start ? { start, end } : undefined;
 
   try {
@@ -52,7 +53,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/meetings/[i
       }
       if (text === null) throw lastError;
 
-      await db`INSERT INTO transcript_chunks (meeting_id, seq, text) VALUES (${id}, ${seq}, ${text || "[no speech]"})
+      await db`INSERT INTO transcript_chunks (meeting_id, seq, text, source) VALUES (${id}, ${seq}, ${text || "[no speech]"}, ${source})
                ON CONFLICT (meeting_id, seq) DO NOTHING`;
       await db`UPDATE meetings SET updated_at = now() WHERE id = ${id}`;
     }
@@ -60,8 +61,8 @@ export async function POST(request: Request, ctx: RouteContext<"/api/meetings/[i
     // Once the last window of a file is transcribed, remove the audio from Google's storage.
     if (body.last === true) await deleteFile(fileName);
 
-    const row = (await db`SELECT text FROM transcript_chunks WHERE meeting_id = ${id} AND seq = ${seq}`) as { text: string }[];
-    return NextResponse.json({ seq, text: row[0]?.text ?? "" });
+    const row = (await db`SELECT text, source FROM transcript_chunks WHERE meeting_id = ${id} AND seq = ${seq}`) as { text: string; source: string | null }[];
+    return NextResponse.json({ seq, text: row[0]?.text ?? "", source: row[0]?.source ?? null });
   } catch (err) {
     return errorResponse(err);
   }
